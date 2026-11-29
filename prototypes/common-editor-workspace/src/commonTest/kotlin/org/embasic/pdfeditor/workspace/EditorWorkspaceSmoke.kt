@@ -339,5 +339,61 @@ fun main() {
         check(plan.sources == listOf(SourceDocumentRef("bulk", 10_000)))
         check(h.current.pages.size == 10_000)
     }
+    scenario("revision validates canonical SHA256 and positive byte length") {
+        val good = SourceRevision("a".repeat(64), 1)
+        check(good.byteLength == 1L)
+        for (bad in listOf("A".repeat(64), "g".repeat(64), "a".repeat(63), "a".repeat(65))) {
+            rejects<IllegalArgumentException> { SourceRevision(bad, 1) }
+        }
+        rejects<IllegalArgumentException> { SourceRevision(good.sha256, 0) }
+        rejects<IllegalArgumentException> { SourceRevision(good.sha256, -1) }
+    }
+    scenario("selected export validates only its referenced source revisions") {
+        val a = SourceDocumentRef("a", 2, SourceRevision("a".repeat(64), 123))
+        val b = SourceDocumentRef("b", 1, SourceRevision("b".repeat(64), 456))
+        val h = EditorHistory.start().dispatch(EditorAction.ImportSource(a, listOf("a1", "a2")))
+            .dispatch(EditorAction.ImportSource(b, listOf("b1")))
+            .dispatch(EditorAction.SelectPages(setOf("a2")))
+        val plan = EditorExportPlan.fromSelection(h.current)
+        plan.requireMatchingSourceRevisions(listOf(a.copy()))
+        rejects<IllegalArgumentException> { plan.requireMatchingSourceRevisions(listOf(a, b)) }
+        rejects<IllegalArgumentException> { plan.requireMatchingSourceRevisions(emptyList()) }
+    }
+    scenario("missing import revision fails closed") {
+        val plan = EditorExportPlan.from(base().current)
+        rejects<IllegalArgumentException> { plan.requireMatchingSourceRevisions(plan.sources) }
+        rejects<IllegalArgumentException> {
+            plan.requireMatchingSourceRevisions(listOf(SourceDocumentRef("s1", 3, SourceRevision("a".repeat(64), 1))))
+        }
+    }
+    scenario("source fingerprint, byte length and page count mismatch reject") {
+        val a = SourceDocumentRef("a", 2, SourceRevision("a".repeat(64), 123))
+        val plan = EditorExportPlan.from(EditorHistory.start().dispatch(EditorAction.ImportSource(a, listOf("a1", "a2"))).current)
+        for (changed in listOf(a.copy(revision = null), a.copy(revision = SourceRevision("b".repeat(64), 123)), a.copy(revision = SourceRevision("a".repeat(64), 124)), a.copy(pageCount = 3), a.copy(id = "other"))) {
+            rejects<IllegalArgumentException> { plan.requireMatchingSourceRevisions(listOf(changed)) }
+        }
+    }
+    scenario("source revision observations reject duplicate IDs and accept different observation order") {
+        val a = SourceDocumentRef("a", 1, SourceRevision("a".repeat(64), 1))
+        val b = SourceDocumentRef("b", 1, SourceRevision("b".repeat(64), 2))
+        val h = EditorHistory.start().dispatch(EditorAction.ImportSource(a, listOf("a1")))
+            .dispatch(EditorAction.ImportSource(b, listOf("b1")))
+        val plan = EditorExportPlan.from(h.current)
+        plan.requireMatchingSourceRevisions(listOf(b, a))
+        rejects<IllegalArgumentException> { plan.requireMatchingSourceRevisions(listOf(a, a)) }
+        rejects<IllegalArgumentException> { plan.requireMatchingSourceRevisions(listOf(b)) }
+    }
+    scenario("revision remains bound through edit, undo and selected export") {
+        val a = SourceDocumentRef("a", 1, SourceRevision("a".repeat(64), 123))
+        val h = EditorHistory.start().dispatch(EditorAction.ImportSource(a, listOf("a1")))
+            .dispatch(EditorAction.DuplicatePage("a1", "copy"))
+            .dispatch(EditorAction.RotatePage("copy", 1))
+            .dispatch(EditorAction.SelectPages(setOf("copy")))
+        val plan = EditorExportPlan.fromSelection(h.current)
+        plan.requireMatchingSourceRevisions(listOf(a))
+        check(plan.pages == listOf(EditorExportPage("a", 0, 1)))
+        check(h.undo().current.sources.single().revision == a.revision)
+        check(h.undo().redo().current.sources.single().revision == a.revision)
+    }
     println("RESULT: $executed/$executed PASS (isolated Kotlin/JVM smoke only)")
 }
