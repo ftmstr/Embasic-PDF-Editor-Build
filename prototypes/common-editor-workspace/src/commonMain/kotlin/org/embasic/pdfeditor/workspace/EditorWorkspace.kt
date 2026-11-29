@@ -1,7 +1,15 @@
 package org.embasic.pdfeditor.workspace
 
 /** Clean-room, platform-neutral proof of concept. No PDF bytes, URI, path or renderer handles. */
-data class SourceDocumentRef(val id: String, val pageCount: Int) {
+data class SourceRevision(val sha256: String, val byteLength: Long) {
+    init {
+        require(sha256.length == 64 && sha256.all { it in '0'..'9' || it in 'a'..'f' }) { "invalid source SHA-256" }
+        require(byteLength > 0) { "invalid source byte length" }
+    }
+}
+
+/** Null revision supports old model-only imports; such imports cannot pass revision admission. */
+data class SourceDocumentRef(val id: String, val pageCount: Int, val revision: SourceRevision? = null) {
     init {
         require(id.isNotBlank()) { "source ID must not be blank" }
         require(pageCount in 1..10_000) { "unsupported source page count" }
@@ -218,6 +226,23 @@ class EditorExportPlan private constructor(
 ) {
     val sources: List<SourceDocumentRef> get() = storedSources.toList()
     val pages: List<EditorExportPage> get() = storedPages.toList()
+
+    /**
+     * Compare observations for exactly the referenced sources against the imported snapshot.
+     * This validates reported identities only. The platform adapter must measure and consume
+     * the same verified bytes, enforce permissions, and prevent subsequent replacement.
+     */
+    fun requireMatchingSourceRevisions(observed: List<SourceDocumentRef>) {
+        val snapshot = observed.toList()
+        val byId = snapshot.associateBy { it.id }
+        require(byId.size == snapshot.size && byId.keys == storedSources.map { it.id }.toSet()) {
+            "source observation set mismatch"
+        }
+        for (expected in storedSources) {
+            require(expected.revision != null) { "missing imported source revision" }
+            require(byId[expected.id] == expected) { "source revision changed" }
+        }
+    }
 
     companion object {
         fun from(state: EditorDocumentState): EditorExportPlan = fromPages(state.sources, state.pages)
