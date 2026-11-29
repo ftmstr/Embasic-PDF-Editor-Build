@@ -1,0 +1,158 @@
+package org.embasic.pdfeditor.workspace.desktop
+
+import org.embasic.pdfeditor.workspace.EditorExportPlan
+import org.embasic.pdfeditor.workspace.SourceRevision
+import java.io.IOException
+import java.io.InputStream
+import java.io.InterruptedIOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+
+/** Paths are supplied by a trusted, user-authorized desktop file selection adapter. */
+data class SourceFileBinding(val sourceId: String, val path: Path)
+
+/** Owned RAM-only snapshot. Streams expire at the end of the synchronous consumer scope. */
+class VerifiedSourceBytes internal constructor(
+    val sourceId: String,
+    val revision: SourceRevision,
+    private val bytes: ByteArray,
+) {
+    private var active = true
+
+    @Synchronized
+    fun openStream(): InputStream {
+        check(active) { "source snapshot expired" }
+        return object : InputStream() {
+            private var position = 0
+            private var closed = false
+
+            override fun read(): Int = synchronized(this@VerifiedSourceBytes) {
+                ensureReadable()
+                if (position == bytes.size) -1 else bytes[position++].toInt() and 0xff
+            }
+
+            override fun read(target: ByteArray, offset: Int, length: Int): Int = synchronized(this@VerifiedSourceBytes) {
+                ensureReadable()
+                if (offset < 0 || length < 0 || offset > target.size - length) throw IndexOutOfBoundsException()
+                if (length == 0) 0 else if (position == bytes.size) -1 else {
+                    val count = minOf(length, bytes.size - position)
+                    bytes.copyInto(target, offset, position, position + count)
+                    position += count
+                    count
+                }
+            }
+
+            override fun close() = synchronized(this@VerifiedSourceBytes) { closed = true }
+
+            private fun ensureReadable() {
+                if (closed || !active) throw IOException("source stream expired")
+            }
+        }
+    }
+
+    @Synchronized
+    internal fun expire() {
+        active = false
+        bytes.fill(0)
+    }
+}
+
+/**
+ * Isolated desktop/JVM adapter, not a PDF parser or production permission broker.
+ * Aggregate owned bytes per call are bounded; no temporary file is created.
+ * The caller must authorize paths and their ancestors, bound concurrent calls, and
+ * inspect actual page counts from these streams before structural PDF operations.
+ * No claim of secure ancestor traversal or coherent snapshot of concurrent writers.
+ */
+object DesktopSourceSnapshots {
+    const val MAX_TOTAL_BYTES = 64 * 1024 * 1024
+
+    fun <T> withVerifiedSources(
+        plan: EditorExportPlan,
+        bindings: List<SourceFileBinding>,
+        maxTotalBytes: Int = MAX_TOTAL_BYTES,
+        consume: (List<VerifiedSourceBytes>) -> T,
+    ): T {
+        require(maxTotalBytes in 1..MAX_TOTAL_BYTES) { "invalid snapshot byte budget" }
+        val expected = plan.sources
+        val entries = bindings.toList()
+        val paths = entries.associateBy { it.sourceId }
+        require(paths.size == entries.size && paths.keys == expected.map { it.id }.toSet()) {
+            "source binding set mismatch"
+        }
+        var remaining = maxTotalBytes.toLong()
+        for (source in expected) {
+            val revision = requireNotNull(source.revision) { "missing imported source revision" }
+            require(revision.byteLength <= remaining) { "snapshot byte budget exceeded" }
+            remaining -= revision.byteLength
+        }
+        val acquired = ArrayList<VerifiedSourceBytes>(expected.size)
+        try {
+            for (source in expected) {
+                checkInterrupted()
+                acquired.add(capture(source.id, paths.getValue(source.id).path, source.revision!!))
+            }
+            // Byte identity is measured here; the imported page count is not parsed here.
+            plan.requireMatchingSourceRevisions(expected.zip(acquired).map { (source, snapshot) ->
+                source.copy(revision = snapshot.revision)
+            })
+            checkInterrupted()
+            return consume(acquired.toList())
+        } finally {
+            acquired.forEach { it.expire() }
+        }
+    }
+
+    private fun capture(id: String, path: Path, expected: SourceRevision): VerifiedSourceBytes {
+        val before = attributes(path)
+        require(before.isRegularFile && before.fileKey() != null) { "unsupported source file identity" }
+        require(before.size() == expected.byteLength) { "source length changed" }
+        val bytes = ByteArray(expected.byteLength.toInt())
+        var transferred = false
+        try {
+            FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
+                val buffer = ByteBuffer.wrap(bytes)
+                while (buffer.hasRemaining()) {
+                    checkInterrupted()
+                    if (channel.read(buffer) <= 0) throw IOException("incomplete source snapshot")
+                }
+                if (channel.read(ByteBuffer.allocate(1)) != -1 || channel.size() != expected.byteLength) {
+                    throw IOException("source length changed during read")
+                }
+                val after = attributes(path)
+                require(after.isRegularFile && before.fileKey() == after.fileKey() &&
+                    before.size() == after.size() && before.lastModifiedTime() == after.lastModifiedTime()) {
+                    "source metadata changed during read"
+                }
+            }
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            val hex = "0123456789abcdef"
+            val fingerprint = buildString(64) {
+                for (byte in digest) {
+                    val value = byte.toInt() and 0xff
+                    append(hex[value ushr 4]); append(hex[value and 15])
+                }
+            }
+            val actual = SourceRevision(fingerprint, bytes.size.toLong())
+            require(actual == expected) { "source revision changed" }
+            val snapshot = VerifiedSourceBytes(id, actual, bytes)
+            transferred = true
+            return snapshot
+        } finally {
+            if (!transferred) bytes.fill(0)
+        }
+    }
+
+    private fun attributes(path: Path): BasicFileAttributes =
+        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+
+    private fun checkInterrupted() {
+        if (Thread.currentThread().isInterrupted) throw InterruptedIOException("source acquisition interrupted")
+    }
+}
