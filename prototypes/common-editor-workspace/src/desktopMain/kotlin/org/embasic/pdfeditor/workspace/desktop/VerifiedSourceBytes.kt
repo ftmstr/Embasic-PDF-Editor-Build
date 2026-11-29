@@ -21,7 +21,7 @@ data class SourceFileBinding(val sourceId: String, val path: Path)
 class VerifiedSourceBytes internal constructor(
     val sourceId: String,
     val revision: SourceRevision,
-    private val bytes: ByteArray,
+    private var bytes: ByteArray,
 ) {
     private var active = true
 
@@ -60,18 +60,66 @@ class VerifiedSourceBytes internal constructor(
     internal fun expire() {
         active = false
         bytes.fill(0)
+        bytes = ByteArray(0)
     }
 }
 
 /**
  * Isolated desktop/JVM adapter, not a PDF parser or production permission broker.
  * Aggregate owned bytes per call are bounded; no temporary file is created.
- * The caller must authorize paths and their ancestors, bound concurrent calls, and
- * inspect actual page counts from these streams before structural PDF operations.
+ * Shared admission bounds owned arrays and active scopes in this JVM.
+ * Caller must authorize paths and inspect actual PDF page counts.
  * No claim of secure ancestor traversal or coherent snapshot of concurrent writers.
  */
 object DesktopSourceSnapshots {
     const val MAX_TOTAL_BYTES = 64 * 1024 * 1024
+    const val MAX_ACTIVE_SCOPES = 4
+    private val admissionLock = Any()
+    private var reservedBytes = 0L
+    private var activeScopes = 0
+
+    /** Measure actual imported bytes without inventing a page count. */
+    fun <T> withImportedSource(
+        binding: SourceFileBinding,
+        maxTotalBytes: Int = MAX_TOTAL_BYTES,
+        consume: (VerifiedSourceBytes) -> T,
+    ): T {
+        require(binding.sourceId.isNotBlank()) { "source ID must not be blank" }
+        require(maxTotalBytes in 1..MAX_TOTAL_BYTES) { "invalid snapshot byte budget" }
+        checkInterrupted()
+        val before = attributes(binding.path)
+        require(before.isRegularFile && before.fileKey() != null) { "unsupported source file identity" }
+        require(before.size() in 1..maxTotalBytes.toLong()) { "snapshot byte budget exceeded" }
+        return withReservation(before.size()) {
+            val snapshot = capture(binding.sourceId, binding.path, before.size(), null)
+            try {
+                checkInterrupted()
+                consume(snapshot)
+            } finally {
+                snapshot.expire()
+            }
+        }
+    }
+
+    /** Fail fast; never hold the lock during I/O or callback. */
+    private fun <T> withReservation(byteCount: Long, block: () -> T): T {
+        checkInterrupted()
+        synchronized(admissionLock) {
+            if (activeScopes >= MAX_ACTIVE_SCOPES || byteCount > MAX_TOTAL_BYTES - reservedBytes) {
+                throw IOException("snapshot capacity unavailable")
+            }
+            reservedBytes += byteCount
+            activeScopes++
+        }
+        try {
+            return block()
+        } finally {
+            synchronized(admissionLock) {
+                reservedBytes -= byteCount
+                activeScopes--
+            }
+        }
+    }
 
     fun <T> withVerifiedSources(
         plan: EditorExportPlan,
@@ -92,28 +140,31 @@ object DesktopSourceSnapshots {
             require(revision.byteLength <= remaining) { "snapshot byte budget exceeded" }
             remaining -= revision.byteLength
         }
-        val acquired = ArrayList<VerifiedSourceBytes>(expected.size)
-        try {
-            for (source in expected) {
+        return withReservation(maxTotalBytes.toLong() - remaining) {
+            val acquired = ArrayList<VerifiedSourceBytes>(expected.size)
+            try {
+                for (source in expected) {
+                    checkInterrupted()
+                    val revision = source.revision!!
+                    acquired.add(capture(source.id, paths.getValue(source.id).path, revision.byteLength, revision))
+                }
+                // Byte identity is measured here; the imported page count is not parsed here.
+                plan.requireMatchingSourceRevisions(expected.zip(acquired).map { (source, snapshot) ->
+                    source.copy(revision = snapshot.revision)
+                })
                 checkInterrupted()
-                acquired.add(capture(source.id, paths.getValue(source.id).path, source.revision!!))
+                consume(acquired.toList())
+            } finally {
+                acquired.forEach { it.expire() }
             }
-            // Byte identity is measured here; the imported page count is not parsed here.
-            plan.requireMatchingSourceRevisions(expected.zip(acquired).map { (source, snapshot) ->
-                source.copy(revision = snapshot.revision)
-            })
-            checkInterrupted()
-            return consume(acquired.toList())
-        } finally {
-            acquired.forEach { it.expire() }
         }
     }
 
-    private fun capture(id: String, path: Path, expected: SourceRevision): VerifiedSourceBytes {
+    private fun capture(id: String, path: Path, length: Long, expected: SourceRevision?): VerifiedSourceBytes {
         val before = attributes(path)
         require(before.isRegularFile && before.fileKey() != null) { "unsupported source file identity" }
-        require(before.size() == expected.byteLength) { "source length changed" }
-        val bytes = ByteArray(expected.byteLength.toInt())
+        require(before.size() == length) { "source length changed" }
+        val bytes = ByteArray(length.toInt())
         var transferred = false
         try {
             FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
@@ -122,7 +173,7 @@ object DesktopSourceSnapshots {
                     checkInterrupted()
                     if (channel.read(buffer) <= 0) throw IOException("incomplete source snapshot")
                 }
-                if (channel.read(ByteBuffer.allocate(1)) != -1 || channel.size() != expected.byteLength) {
+                if (channel.read(ByteBuffer.allocate(1)) != -1 || channel.size() != length) {
                     throw IOException("source length changed during read")
                 }
                 val after = attributes(path)
@@ -140,7 +191,7 @@ object DesktopSourceSnapshots {
                 }
             }
             val actual = SourceRevision(fingerprint, bytes.size.toLong())
-            require(actual == expected) { "source revision changed" }
+            require(expected == null || actual == expected) { "source revision changed" }
             val snapshot = VerifiedSourceBytes(id, actual, bytes)
             transferred = true
             return snapshot
@@ -149,8 +200,17 @@ object DesktopSourceSnapshots {
         }
     }
 
-    private fun attributes(path: Path): BasicFileAttributes =
-        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    /** Reject ambiguous paths and observed symlink ancestors; not race-free traversal. */
+    private fun attributes(path: Path): BasicFileAttributes {
+        require(path.isAbsolute && path == path.normalize()) { "ambiguous source path" }
+        var parent = path.parent
+        while (parent != null) {
+            val attrs = Files.readAttributes(parent, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            require(attrs.isDirectory && !attrs.isSymbolicLink) { "unsupported source ancestor" }
+            parent = parent.parent
+        }
+        return Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    }
 
     private fun checkInterrupted() {
         if (Thread.currentThread().isInterrupted) throw InterruptedIOException("source acquisition interrupted")
