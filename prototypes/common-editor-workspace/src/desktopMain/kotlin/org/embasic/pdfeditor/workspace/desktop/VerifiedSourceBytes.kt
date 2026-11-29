@@ -64,6 +64,28 @@ class VerifiedSourceBytes internal constructor(
     }
 }
 
+/** Single-use acquisition scope, owned by the selecting thread. Not an OS permission token. */
+class SelectedSource internal constructor(
+    val sourceId: String,
+    private var acquire: (() -> VerifiedSourceBytes)?,
+) {
+    private val owner = Thread.currentThread()
+
+    fun <T> withSnapshot(consume: (VerifiedSourceBytes) -> T): T {
+        check(Thread.currentThread() === owner) { "selection thread mismatch" }
+        val action = checkNotNull(acquire) { "selection expired or consumed" }
+        acquire = null
+        val snapshot = action()
+        try {
+            return consume(snapshot)
+        } finally {
+            snapshot.expire()
+        }
+    }
+
+    internal fun expire() { acquire = null }
+}
+
 /**
  * Isolated desktop/JVM adapter, not a PDF parser or production permission broker.
  * Aggregate owned bytes per call are bounded; no temporary file is created.
@@ -84,6 +106,19 @@ object DesktopSourceSnapshots {
         maxTotalBytes: Int = MAX_TOTAL_BYTES,
         consume: (VerifiedSourceBytes) -> T,
     ): T {
+        return withSelectedSource(binding, maxTotalBytes) { it.withSnapshot(consume) }
+    }
+
+    /**
+     * Trusted caller supplies the user-selected path. Hold the read-only channel and
+     * reservation through the synchronous selection scope; no path reopen on capture.
+     * Path metadata checks are observations, not an atomic handle-to-path attestation.
+     */
+    fun <T> withSelectedSource(
+        binding: SourceFileBinding,
+        maxTotalBytes: Int = MAX_TOTAL_BYTES,
+        consume: (SelectedSource) -> T,
+    ): T {
         require(binding.sourceId.isNotBlank()) { "source ID must not be blank" }
         require(maxTotalBytes in 1..MAX_TOTAL_BYTES) { "invalid snapshot byte budget" }
         checkInterrupted()
@@ -91,12 +126,18 @@ object DesktopSourceSnapshots {
         require(before.isRegularFile && before.fileKey() != null) { "unsupported source file identity" }
         require(before.size() in 1..maxTotalBytes.toLong()) { "snapshot byte budget exceeded" }
         return withReservation(before.size()) {
-            val snapshot = capture(binding.sourceId, binding.path, before.size(), null)
-            try {
-                checkInterrupted()
-                consume(snapshot)
-            } finally {
-                snapshot.expire()
+            FileChannel.open(binding.path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
+                requireSameSelection(binding.path, before)
+                require(channel.size() == before.size()) { "source length changed" }
+                val selected = SelectedSource(binding.sourceId) {
+                    captureOpen(binding.sourceId, binding.path, before, channel, null)
+                }
+                try {
+                    checkInterrupted()
+                    consume(selected)
+                } finally {
+                    selected.expire()
+                }
             }
         }
     }
@@ -164,24 +205,44 @@ object DesktopSourceSnapshots {
         val before = attributes(path)
         require(before.isRegularFile && before.fileKey() != null) { "unsupported source file identity" }
         require(before.size() == length) { "source length changed" }
+        var captured: VerifiedSourceBytes? = null
+        try {
+            return FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
+                captureOpen(id, path, before, channel, expected).also { captured = it }
+            }
+        } catch (failure: Throwable) {
+            captured?.expire()
+            throw failure
+        }
+    }
+
+    private fun requireSameSelection(path: Path, before: BasicFileAttributes) {
+        val after = attributes(path)
+        require(after.isRegularFile && before.fileKey() == after.fileKey() &&
+            before.size() == after.size() && before.lastModifiedTime() == after.lastModifiedTime()) {
+            "source selection changed"
+        }
+    }
+
+    private fun captureOpen(
+        id: String, path: Path, before: BasicFileAttributes, channel: FileChannel, expected: SourceRevision?,
+    ): VerifiedSourceBytes {
+        checkInterrupted()
+        requireSameSelection(path, before)
+        val length = before.size()
+        require(channel.size() == length) { "source length changed" }
         val bytes = ByteArray(length.toInt())
         var transferred = false
         try {
-            FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
-                val buffer = ByteBuffer.wrap(bytes)
-                while (buffer.hasRemaining()) {
-                    checkInterrupted()
-                    if (channel.read(buffer) <= 0) throw IOException("incomplete source snapshot")
-                }
-                if (channel.read(ByteBuffer.allocate(1)) != -1 || channel.size() != length) {
-                    throw IOException("source length changed during read")
-                }
-                val after = attributes(path)
-                require(after.isRegularFile && before.fileKey() == after.fileKey() &&
-                    before.size() == after.size() && before.lastModifiedTime() == after.lastModifiedTime()) {
-                    "source metadata changed during read"
-                }
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) {
+                checkInterrupted()
+                if (channel.read(buffer) <= 0) throw IOException("incomplete source snapshot")
             }
+            if (channel.read(ByteBuffer.allocate(1)) != -1 || channel.size() != length) {
+                throw IOException("source length changed during read")
+            }
+            requireSameSelection(path, before)
             val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
             val hex = "0123456789abcdef"
             val fingerprint = buildString(64) {
