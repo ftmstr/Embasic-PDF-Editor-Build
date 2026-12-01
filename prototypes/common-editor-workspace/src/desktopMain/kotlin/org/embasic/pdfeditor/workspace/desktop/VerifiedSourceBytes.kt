@@ -6,12 +6,15 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
+import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.OpenOption
+import java.nio.file.SecureDirectoryStream
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.BasicFileAttributeView
 import java.security.MessageDigest
 
 /** Paths are supplied by a trusted, user-authorized desktop file selection adapter. */
@@ -91,11 +94,12 @@ class SelectedSource internal constructor(
  * Aggregate owned bytes per call are bounded; no temporary file is created.
  * Shared admission bounds owned arrays and active scopes in this JVM.
  * Caller must authorize paths and inspect actual PDF page counts.
- * No claim of secure ancestor traversal or coherent snapshot of concurrent writers.
+ * Requires a SecureDirectoryStream provider; not native handle attestation or a coherent concurrent-writer snapshot.
  */
 object DesktopSourceSnapshots {
     const val MAX_TOTAL_BYTES = 64 * 1024 * 1024
     const val MAX_ACTIVE_SCOPES = 4
+    private const val MAX_PATH_COMPONENTS = 64
     private val admissionLock = Any()
     private var reservedBytes = 0L
     private var activeScopes = 0
@@ -126,11 +130,11 @@ object DesktopSourceSnapshots {
         require(before.isRegularFile && before.fileKey() != null) { "unsupported source file identity" }
         require(before.size() in 1..maxTotalBytes.toLong()) { "snapshot byte budget exceeded" }
         return withReservation(before.size()) {
-            FileChannel.open(binding.path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
-                requireSameSelection(binding.path, before)
+            withAnchoredChannel(binding.path, before) { channel, verify ->
+                verify()
                 require(channel.size() == before.size()) { "source length changed" }
                 val selected = SelectedSource(binding.sourceId) {
-                    captureOpen(binding.sourceId, binding.path, before, channel, null)
+                    captureOpen(binding.sourceId, before, channel, null, verify)
                 }
                 try {
                     checkInterrupted()
@@ -207,8 +211,8 @@ object DesktopSourceSnapshots {
         require(before.size() == length) { "source length changed" }
         var captured: VerifiedSourceBytes? = null
         try {
-            return FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
-                captureOpen(id, path, before, channel, expected).also { captured = it }
+            return withAnchoredChannel(path, before) { channel, verify ->
+                captureOpen(id, before, channel, expected, verify).also { captured = it }
             }
         } catch (failure: Throwable) {
             captured?.expire()
@@ -216,19 +220,71 @@ object DesktopSourceSnapshots {
         }
     }
 
-    private fun requireSameSelection(path: Path, before: BasicFileAttributes) {
-        val after = attributes(path)
+    private fun requireSameSelection(before: BasicFileAttributes, after: BasicFileAttributes) {
         require(after.isRegularFile && before.fileKey() == after.fileKey() &&
             before.size() == after.size() && before.lastModifiedTime() == after.lastModifiedTime()) {
             "source selection changed"
         }
     }
 
+    /**
+     * Open each directory relative to a live directory handle, refusing links and unsupported
+     * providers. Keep the bounded chain alive for the synchronous scope. Compare observed
+     * directory identities and leaf metadata at read boundaries; no atomic leaf attestation.
+     */
+    private fun <T> withAnchoredChannel(
+        path: Path, before: BasicFileAttributes,
+        consume: (SeekableByteChannel, () -> Unit) -> T,
+    ): T {
+        val root = requireNotNull(path.root)
+        val identities = ArrayList<Pair<Path, Any>>()
+        fun readNamed(named: Path): BasicFileAttributes =
+            Files.readAttributes(named, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        fun requireDirectory(named: Path, key: Any) {
+            val observed = readNamed(named)
+            require(observed.isDirectory && observed.fileKey() == key) { "source ancestor changed" }
+        }
+        fun walk(dir: SecureDirectoryStream<Path>, named: Path, index: Int): T {
+            checkInterrupted()
+            val attrs = dir.getFileAttributeView(BasicFileAttributeView::class.java).readAttributes()
+            val key = requireNotNull(attrs.fileKey()) { "unsupported directory identity" }
+            require(attrs.isDirectory) { "unsupported source ancestor" }
+            requireDirectory(named, key)
+            identities.add(named to key)
+            if (index < path.nameCount - 1) {
+                val part = path.getName(index)
+                return dir.newDirectoryStream(part, LinkOption.NOFOLLOW_LINKS).use { child ->
+                    walk(child, named.resolve(part), index + 1)
+                }
+            }
+            val leaf = path.fileName
+            val verify = {
+                for ((ancestor, identity) in identities) requireDirectory(ancestor, identity)
+                requireSameSelection(before, dir.getFileAttributeView(
+                    leaf, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes())
+                requireSameSelection(before, readNamed(path))
+            }
+            verify()
+            val options = setOf<OpenOption>(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+            return dir.newByteChannel(leaf, options).use { channel ->
+                verify()
+                consume(channel, verify)
+            }
+        }
+        return Files.newDirectoryStream(root).use { opened ->
+            val secure = opened as? SecureDirectoryStream<Path>
+                ?: throw IOException("secure directory provider unavailable")
+            walk(secure, root, 0)
+        }
+    }
+
     private fun captureOpen(
-        id: String, path: Path, before: BasicFileAttributes, channel: FileChannel, expected: SourceRevision?,
+        id: String, before: BasicFileAttributes, channel: SeekableByteChannel, expected: SourceRevision?,
+        verify: () -> Unit,
     ): VerifiedSourceBytes {
         checkInterrupted()
-        requireSameSelection(path, before)
+        verify()
         val length = before.size()
         require(channel.size() == length) { "source length changed" }
         val bytes = ByteArray(length.toInt())
@@ -242,7 +298,7 @@ object DesktopSourceSnapshots {
             if (channel.read(ByteBuffer.allocate(1)) != -1 || channel.size() != length) {
                 throw IOException("source length changed during read")
             }
-            requireSameSelection(path, before)
+            verify()
             val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
             val hex = "0123456789abcdef"
             val fingerprint = buildString(64) {
@@ -261,9 +317,10 @@ object DesktopSourceSnapshots {
         }
     }
 
-    /** Reject ambiguous paths and observed symlink ancestors; not race-free traversal. */
+    /** Preliminary observed metadata check before reservation and anchored open. */
     private fun attributes(path: Path): BasicFileAttributes {
         require(path.isAbsolute && path == path.normalize()) { "ambiguous source path" }
+        require(path.nameCount in 1..MAX_PATH_COMPONENTS) { "unsupported source path depth" }
         var parent = path.parent
         while (parent != null) {
             val attrs = Files.readAttributes(parent, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
